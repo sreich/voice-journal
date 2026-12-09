@@ -3,6 +3,7 @@ package dev.zyriel.voicejournal.pipeline
 import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import dev.zyriel.voicejournal.audio.AudioRecorder
@@ -467,7 +468,7 @@ class RecordingController internal constructor(
             val store = JournalStore(app, dao, scope) { controller?.engine }
             return RecordingController(
                 scope = scope,
-                recorder = AudioRecorder(scope),
+                recorder = AudioRecorder(scope, app.getSystemService(AudioManager::class.java)),
                 dao = dao,
                 dir = File(app.filesDir, "recordings"),
                 transcribe = { transcriber.transcribeStrict(it) },

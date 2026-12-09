@@ -2,8 +2,10 @@ package dev.zyriel.voicejournal.audio
 
 import android.annotation.SuppressLint
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.Build
 import dev.zyriel.voicejournal.pipeline.RecordingController
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -31,8 +33,18 @@ import kotlin.math.sqrt
  * AudioRecord failure has not been reproduced on hardware. The switch from
  * the MIC source to VOICE_RECOGNITION, and the disk-error path, are not yet
  * device-verified.
+ *
+ * When a headset microphone is connected (LE Audio, Bluetooth SCO, wired or
+ * USB, see [HeadsetInput]) it is chosen at start; otherwise the built-in mic
+ * is used. The choice is made once per recording: plugging a headset in or
+ * out mid-recording does not move the capture. An LE Audio headset is
+ * recorded with the UNPROCESSED (or CAMCORDER) source, see
+ * [HeadsetInput.audioSource].
  */
-class AudioRecorder(private val scope: CoroutineScope) : RecordingController.Capture {
+class AudioRecorder(
+    private val scope: CoroutineScope,
+    private val audioManager: AudioManager? = null,
+) : RecordingController.Capture {
 
     sealed interface State {
         data object Idle : State
@@ -82,9 +94,14 @@ class AudioRecorder(private val scope: CoroutineScope) : RecordingController.Cap
         // 4x min buffer: headroom against underruns without meaningful latency cost.
         val bufSize = minBuf * 4
 
+        val headset = audioManager?.let { HeadsetInput.find(it) }
+        val unprocessedSupported = audioManager?.getProperty(
+            AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED
+        ) == "true"
+
         val recorder = try {
             AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                HeadsetInput.audioSource(headset?.type, unprocessedSupported),
                 WavWriter.SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
@@ -104,6 +121,13 @@ class AudioRecorder(private val scope: CoroutineScope) : RecordingController.Cap
             return false
         }
 
+        if (headset != null) recorder.setPreferredDevice(headset)
+        // A classic SCO headset only carries audio once it is the communication
+        // device (API 31+); LE Audio routes from the preferred device alone.
+        val scoRouted = headset != null && HeadsetInput.isScoInput(headset) &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            audioManager?.setCommunicationDevice(headset) == true
+
         _state.value = State.Recording(outFile)
         _elapsedMs.value = 0L
 
@@ -117,6 +141,13 @@ class AudioRecorder(private val scope: CoroutineScope) : RecordingController.Cap
                 // which the controller observes and salvages.
                 WavWriter(outFile).use { wav ->
                     recorder.startRecording()
+                    if (headset != null && recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                        // The headset refused the capture (for instance the
+                        // 16 kHz format): fall back to the built-in mic.
+                        runCatching { recorder.stop() }
+                        recorder.setPreferredDevice(null)
+                        recorder.startRecording()
+                    }
                     if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
                         _state.value = State.Error("Microphone is unavailable (in use by another app?)")
                         return@use
@@ -143,6 +174,7 @@ class AudioRecorder(private val scope: CoroutineScope) : RecordingController.Cap
             } finally {
                 runCatching { recorder.stop() }
                 recorder.release()
+                if (scoRouted) audioManager?.clearCommunicationDevice()
                 _level.value = 0f
                 if (_state.value is State.Recording) _state.value = State.Idle
             }
